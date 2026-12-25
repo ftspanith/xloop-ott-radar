@@ -1,8 +1,9 @@
 import { config } from '../src/config.js';
 import { connectDatabase } from '../src/db.js';
 import { createBot } from '../src/bot.js';
-import { readJsonBody, retryTelegramCall, safeSecretMatch, isTransientTelegramError } from '../src/http-helpers.js';
+import { configureDnsOrder, readJsonBody, retryTelegramCall, safeSecretMatch, isTransientTelegramError } from '../src/http-helpers.js';
 
+configureDnsOrder();
 let botPromise = null;
 
 async function getBotRuntime() {
@@ -45,14 +46,29 @@ export function createWebhookHandler({ getRuntime = getBotRuntime, webhookSecret
       res.end('Unauthorized');
       return;
     }
+    let update;
     try {
-      const update = await readJsonBody(req);
+      update = await readJsonBody(req);
+    } catch (error) {
+      res.statusCode = Number(error?.statusCode) || 400;
+      res.end(error.message || 'Invalid JSON body');
+      return;
+    }
+
+    try {
       const bot = await getRuntime();
-      await bot.handleUpdate(update);
+      try {
+        await bot.handleUpdate(update);
+      } catch (botError) {
+        // Never allow handler/upstream transient failures to return HTTP 500 to Telegram
+        // and lock the pending update queue into a permanent retry storm.
+        console.error('[ott-radar-update-error]', botError?.stack || botError?.message || botError);
+      }
       res.statusCode = 200;
       res.setHeader('content-type', 'text/plain');
       res.end('OK');
     } catch (error) {
+      console.error('[ott-radar-runtime-error]', error?.stack || error?.message || error);
       res.statusCode = Number(error?.statusCode) || 500;
       res.end(res.statusCode === 500 ? 'Webhook processing failed' : error.message);
     }

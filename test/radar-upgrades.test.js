@@ -6,6 +6,7 @@ import { formatAvailabilityReport } from '../src/utils/format.js';
 import { formatAnnouncement, pickTip } from '../src/services/branding.js';
 import { reconcileOffers } from '../src/services/catalog-sync.js';
 import { createBot, buildUserHelpText, PUBLIC_COMMANDS, ADMIN_ONLY_COMMANDS } from '../src/bot.js';
+import { createTmdbClient } from '../src/sources/tmdb.js';
 import { createRequestHandler } from '../src/server.js';
 import { createWebhookHandler } from '../api/telegram.js';
 import { retryTelegramCall, isTransientTelegramError, safeSecretMatch } from '../src/http-helpers.js';
@@ -294,6 +295,78 @@ test('role separation, instant /check, HTTP health, webhook secret verification,
     end() {},
   });
   assert.equal(whStatus, 401);
+
+  // Webhook acknowledges with 200 even if bot.handleUpdate throws internally so Telegram's queue never stalls.
+  let errWhStatus = 0;
+  const errWhHandler = createWebhookHandler({
+    getRuntime: async () => ({ async handleUpdate() { throw new Error('Simulated BotError'); } }),
+    webhookSecret: 'sec123',
+  });
+  await errWhHandler({ method: 'POST', url: '/api/telegram', headers: { 'x-telegram-bot-api-secret-token': 'sec123' }, body: { update_id: 99 } }, {
+    setHeader() {},
+    set statusCode(v) { errWhStatus = v; },
+    end() {},
+  });
+  assert.equal(errWhStatus, 200);
+
+  // TMDB client automatically retries transient ECONNRESET failures.
+  let tmdbCalls = 0;
+  const retryTmdb = createTmdbClient({
+    retryAttempts: 3,
+    retryDelayMs: 1,
+    fetchImpl: async () => {
+      tmdbCalls += 1;
+      if (tmdbCalls === 1) {
+        const netErr = new TypeError('fetch failed');
+        netErr.cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+        throw netErr;
+      }
+      return { ok: true, async json() { return { id: 155, title: 'The Dark Knight' }; } };
+    },
+  });
+  const detail = await retryTmdb.details('movie', 155);
+  assert.equal(detail.title, 'The Dark Knight');
+  assert.equal(tmdbCalls, 2);
+
+  // Stale callback query errors and TMDB outage on /check are handled cleanly without throwing.
+  const staleBot = createBot({
+    dbOverride: db,
+    tmdbClient: {
+      async search() { throw new Error('TMDB timeout'); },
+      async details() { return {}; },
+      async externalIds() { return {}; },
+      async watchProviders() { return { results: {} }; },
+    },
+  });
+  staleBot.botInfo = { id: 99, is_bot: true, first_name: 'Xloop OTT RADAR', username: 'XloopOTTRadarBot' };
+  const fallbackReplies = [];
+  staleBot.api.config.use(async (_prev, method, payload) => {
+    if (method === 'answerCallbackQuery') throw new Error('Bad Request: query is too old');
+    fallbackReplies.push({ method, payload });
+    return { ok: true, result: { message_id: 1, chat: { id: payload.chat_id } } };
+  });
+  await staleBot.handleUpdate({
+    update_id: 3,
+    message: {
+      message_id: 12,
+      date: 1700000002,
+      chat: { id: 500, type: 'private' },
+      from: { id: 500, is_bot: false, first_name: 'Tester' },
+      text: '/check Kalki',
+      entities: [{ offset: 0, length: 6, type: 'bot_command' }],
+    },
+  });
+  assert.ok(fallbackReplies.some((c) => String(c.payload.text || '').includes('Could not reach TMDB')));
+  await assert.doesNotReject(() => staleBot.handleUpdate({
+    update_id: 4,
+    callback_query: {
+      id: 'cb-stale',
+      from: { id: 500, is_bot: false, first_name: 'Tester' },
+      chat_instance: 'c1',
+      data: 'menu:status',
+      message: { message_id: 20, chat: { id: 500, type: 'private' }, date: 1, text: 'Menu' },
+    },
+  }));
 
   assert.equal(safeSecretMatch('abc', 'abc'), true);
   assert.equal(safeSecretMatch('abc', 'abd'), false);

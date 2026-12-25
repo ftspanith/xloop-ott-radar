@@ -9,16 +9,16 @@ export function configureDnsOrder() {
 
 export function isTransientTelegramError(error) {
   const code = String(error?.code || error?.cause?.code || '').toUpperCase();
-  const status = Number(error?.error_code || error?.response?.error_code || 0);
+  const status = Number(error?.statusCode || error?.status || error?.error_code || error?.response?.error_code || 0);
   if ([400, 401, 403, 404].includes(status)) return false;
   if (status === 429 || (status >= 500 && status < 600)) return true;
-  if (['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) {
+  if (['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR_CONNECT_TIMEOUT', 'ABORT_ERR'].includes(code)) {
     return true;
   }
-  return /ECONNRESET|ETIMEDOUT|network error|socket hang up|fetch failed/i.test(String(error?.message || ''));
+  return /ECONNRESET|ETIMEDOUT|network error|socket hang up|fetch failed|aborted/i.test(String(error?.message || ''));
 }
 
-export async function retryTelegramCall(fn, { attempts = 4, delayMs = 1000 } = {}) {
+export async function retryAsync(fn, { attempts = 3, delayMs = 600 } = {}) {
   let lastError = null;
   const maxTries = Math.max(1, Number(attempts) || 1);
   for (let attempt = 1; attempt <= maxTries; attempt += 1) {
@@ -34,6 +34,8 @@ export async function retryTelegramCall(fn, { attempts = 4, delayMs = 1000 } = {
   }
   throw lastError;
 }
+
+export const retryTelegramCall = retryAsync;
 
 export function safeSecretMatch(provided, expected) {
   const left = Buffer.from(String(provided || ''), 'utf8');

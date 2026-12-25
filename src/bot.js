@@ -127,6 +127,23 @@ function mainMenuKeyboard() {
     .text('Help & Guide', 'menu:help');
 }
 
+function safeAnswerCbQuery(ctx, options = undefined) {
+  if (typeof ctx?.answerCbQuery !== 'function') return Promise.resolve();
+  return ctx.answerCbQuery(options).catch(() => {});
+}
+
+async function safeEditMessageText(ctx, text, opts = {}) {
+  try {
+    if (typeof ctx?.editMessageText === 'function') {
+      return await ctx.editMessageText(text, opts);
+    }
+  } catch (error) {
+    const desc = String(error?.description || error?.message || '');
+    if (/message is not modified/i.test(desc)) return null;
+  }
+  return ctx.reply(text, opts);
+}
+
 function buildPrefsKeyboard(doc = {}) {
   const realtime = doc.realtime_enabled !== false && doc.active !== false;
   const digest = doc.daily_digest_enabled !== false && doc.active !== false;
@@ -436,7 +453,16 @@ export function createBot({
   async function handleCheckQuery(ctx, rawQuery) {
     const query = String(rawQuery || '').trim();
     if (!query) return ctx.reply('Usage: /check Movie or Series Title');
-    const results = await tmdbClient.search(query);
+    let results;
+    try {
+      results = await tmdbClient.search(query);
+    } catch (error) {
+      console.error('[check-search]', error?.message || error);
+      return ctx.reply(
+        `Could not reach TMDB right now for <code>${escapeHtml(query)}</code>. Please try again in a moment.\n\n<b>${escapeHtml(FOOTER)}</b>`,
+        { parse_mode: 'HTML' },
+      );
+    }
     if (!results.length) {
       return ctx.reply(
         `No matching movie or series found for <code>${escapeHtml(query)}</code>.\n\n<b>${escapeHtml(FOOTER)}</b>`,
@@ -453,7 +479,16 @@ export function createBot({
   bot.command('search', async (ctx) => {
     const query = String(ctx.match || '').trim();
     if (!query) return ctx.reply('Usage: /search Interstellar');
-    const results = await tmdbClient.search(query);
+    let results;
+    try {
+      results = await tmdbClient.search(query);
+    } catch (error) {
+      console.error('[search]', error?.message || error);
+      return ctx.reply(
+        `Could not reach TMDB right now for <code>${escapeHtml(query)}</code>. Please try again shortly.\n\n<b>${escapeHtml(FOOTER)}</b>`,
+        { parse_mode: 'HTML' },
+      );
+    }
     if (!results.length) return ctx.reply('No matching title found in TMDB.');
     const keyboard = new InlineKeyboard();
     const lines = results.slice(0, 6).map((item, index) => {
@@ -480,14 +515,14 @@ export function createBot({
 
   bot.callbackQuery(/^check:(movie|tv):(\d+)$/, async (ctx) => {
     const [, mediaType, rawId] = ctx.match;
-    await ctx.answerCbQuery('Checking OTT providers...');
+    await safeAnswerCbQuery(ctx, { text: 'Checking OTT providers...' });
     await renderInstantAvailability(ctx, mediaType, Number(rawId));
   });
 
   bot.callbackQuery(/^add:(movie|tv):(\d+)$/, async (ctx) => {
     const [, mediaType, rawId] = ctx.match;
     const tmdbId = Number(rawId);
-    const item = await tmdbClient.details(mediaType, tmdbId);
+    const item = await tmdbClient.details(mediaType, tmdbId).catch(() => ({ id: tmdbId, title: `TMDB ${tmdbId}` }));
     const name = item.title || item.name || `TMDB ${tmdbId}`;
     const db = dbRef();
     await db.collection('watchlists').updateOne(
@@ -499,7 +534,7 @@ export function createBot({
       },
       { upsert: true },
     );
-    await ctx.answerCallbackQuery({ text: 'Added to watchlist' });
+    await safeAnswerCbQuery(ctx, { text: 'Added to watchlist' });
     await ctx.reply(
       `Added <b>${escapeHtml(name)}</b> to your watchlist.\n\n${formatTipFooter(pickTip('watchlist', tmdbId))}`,
       { parse_mode: 'HTML' },
@@ -515,14 +550,20 @@ export function createBot({
       { chat_id: ctx.chat.id },
       { $pull: { titles: { tmdb_id: tmdbId, media_type: mediaType } } },
     );
-    await ctx.answerCbQuery({ text: 'Removed from watchlist' });
+    await safeAnswerCbQuery(ctx, { text: 'Removed from watchlist' });
     return sendWatchlistCard(ctx);
   });
 
   bot.command('add', async (ctx) => {
     const query = String(ctx.match || '').trim();
     if (!query) return ctx.reply('Usage: /add Movie or series title');
-    const results = await tmdbClient.search(query);
+    let results;
+    try {
+      results = await tmdbClient.search(query);
+    } catch (error) {
+      console.error('[add]', error?.message || error);
+      return ctx.reply(`Could not reach TMDB right now for <code>${escapeHtml(query)}</code>. Please try again shortly.`, { parse_mode: 'HTML' });
+    }
     if (!results.length) return ctx.reply('No matching movie or series found.');
     const item = results[0];
     const mediaType = item.media_type === 'tv' ? 'tv' : 'movie';
@@ -566,7 +607,7 @@ export function createBot({
       { $set: { active: true, realtime_enabled: next, updated_at: new Date() }, $setOnInsert: { titles: [], user_id: ctx.from.id, created_at: new Date() } },
       { upsert: true },
     );
-    await ctx.answerCbQuery(`Realtime alerts ${next ? 'ON' : 'OFF'}`);
+    await safeAnswerCbQuery(ctx, { text: `Realtime alerts ${next ? 'ON' : 'OFF'}` });
     return sendPrefsCard(ctx, true);
   });
 
@@ -579,7 +620,7 @@ export function createBot({
       { $set: { active: true, daily_digest_enabled: next, updated_at: new Date() }, $setOnInsert: { titles: [], user_id: ctx.from.id, created_at: new Date() } },
       { upsert: true },
     );
-    await ctx.answerCbQuery(`Daily digest ${next ? 'ON' : 'OFF'}`);
+    await safeAnswerCbQuery(ctx, { text: `Daily digest ${next ? 'ON' : 'OFF'}` });
     return sendPrefsCard(ctx, true);
   });
 
@@ -593,25 +634,26 @@ export function createBot({
       { $set: { active: true, preferred_regions: nextRegions, updated_at: new Date() }, $setOnInsert: { titles: [], user_id: ctx.from.id, created_at: new Date() } },
       { upsert: true },
     );
-    await ctx.answerCbQuery(nextRegions.length ? 'Region focus: India (IN)' : 'Region focus: India + Global');
+    await safeAnswerCbQuery(ctx, { text: nextRegions.length ? 'Region focus: India (IN)' : 'Region focus: India + Global' });
     return sendPrefsCard(ctx, true);
   });
 
   bot.callbackQuery('menu:home', async (ctx) => {
-    await ctx.answerCbQuery();
-    return ctx.editMessageText(
+    await safeAnswerCbQuery(ctx);
+    return safeEditMessageText(
+      ctx,
       `<b>${escapeHtml(config.botName)} - Menu</b>\n\n<i>Select an action below or send <code>/check TITLE</code>.</i>\n\n<b>${escapeHtml(FOOTER)}</b>`,
       { parse_mode: 'HTML', reply_markup: mainMenuKeyboard() },
     );
   });
-  bot.callbackQuery('menu:today', async (ctx) => { await ctx.answerCbQuery(); return sendChanges(ctx, { detected_at: { $gte: dateWindow(1) } }, '<b>OTT RADAR - Last 24 Hours</b>', 'today'); });
-  bot.callbackQuery('menu:week', async (ctx) => { await ctx.answerCbQuery(); return sendChanges(ctx, { detected_at: { $gte: dateWindow(7) } }, '<b>OTT RADAR - Last 7 Days</b>', 'today'); });
-  bot.callbackQuery('menu:in', async (ctx) => { await ctx.answerCbQuery(); return sendChanges(ctx, { region: /^IN/i, detected_at: { $gte: dateWindow(7) } }, '<b>OTT RADAR - India (IN) Updates</b>', 'today'); });
-  bot.callbackQuery('menu:watchlist', async (ctx) => { await ctx.answerCbQuery(); return sendWatchlistCard(ctx); });
-  bot.callbackQuery('menu:prefs', async (ctx) => { await ctx.answerCbQuery(); return sendPrefsCard(ctx, false); });
-  bot.callbackQuery('menu:status', async (ctx) => { await ctx.answerCbQuery(); return sendStatusCard(ctx); });
+  bot.callbackQuery('menu:today', async (ctx) => { await safeAnswerCbQuery(ctx); return sendChanges(ctx, { detected_at: { $gte: dateWindow(1) } }, '<b>OTT RADAR - Last 24 Hours</b>', 'today'); });
+  bot.callbackQuery('menu:week', async (ctx) => { await safeAnswerCbQuery(ctx); return sendChanges(ctx, { detected_at: { $gte: dateWindow(7) } }, '<b>OTT RADAR - Last 7 Days</b>', 'today'); });
+  bot.callbackQuery('menu:in', async (ctx) => { await safeAnswerCbQuery(ctx); return sendChanges(ctx, { region: /^IN/i, detected_at: { $gte: dateWindow(7) } }, '<b>OTT RADAR - India (IN) Updates</b>', 'today'); });
+  bot.callbackQuery('menu:watchlist', async (ctx) => { await safeAnswerCbQuery(ctx); return sendWatchlistCard(ctx); });
+  bot.callbackQuery('menu:prefs', async (ctx) => { await safeAnswerCbQuery(ctx); return sendPrefsCard(ctx, false); });
+  bot.callbackQuery('menu:status', async (ctx) => { await safeAnswerCbQuery(ctx); return sendStatusCard(ctx); });
   bot.callbackQuery('menu:help', async (ctx) => {
-    await ctx.answerCbQuery();
+    await safeAnswerCbQuery(ctx);
     return ctx.reply(buildUserHelpText({ admin: isAdmin(ctx.from?.id) }), { parse_mode: 'HTML', disable_web_page_preview: true });
   });
 
