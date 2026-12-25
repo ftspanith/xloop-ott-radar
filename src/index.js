@@ -21,6 +21,7 @@ async function main() {
   await syncCommandMenus(bot).catch((err) => console.warn(`[commands] ${err.message}`));
 
   const useWebhook = Boolean(config.port && config.webhookUrl);
+  const collectorOnly = Boolean(config.hybridCollectorOnly);
   const httpServer = config.port ? startHttpServer({ bot, webhookEnabled: useWebhook }) : null;
 
   await runCatalogSync(bot);
@@ -59,7 +60,9 @@ async function main() {
   process.once('SIGINT', () => shutdown('SIGINT'));
   process.once('SIGTERM', () => shutdown('SIGTERM'));
 
-  if (useWebhook) {
+  if (collectorOnly) {
+    console.log('[ott-radar] HYBRID_COLLECTOR_ONLY=1 active (scheduler & /health only; Telegram updates handled by Vercel webhook)');
+  } else if (useWebhook) {
     const targetUrl = `${config.webhookUrl}/telegram`;
     await retryTelegramCall(
       () => bot.api.setWebhook(targetUrl, {

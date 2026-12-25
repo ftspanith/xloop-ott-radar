@@ -43,6 +43,8 @@ export const config = {
   tmdbDiscoverPages: Math.max(1, Number(process.env.TMDB_DISCOVER_PAGES || 1)),
   httpTimeoutMs: Math.max(3000, Number(process.env.HTTP_TIMEOUT_MS || 15000)),
   port: Math.max(0, Number(process.env.PORT || 0) || 0),
+  hybridCollectorOnly: String(process.env.HYBRID_COLLECTOR_ONLY || 'false').toLowerCase() === 'true'
+    || String(process.env.HYBRID_COLLECTOR_ONLY || '') === '1',
   webhookUrl: normalizeUrl(process.env.TELEGRAM_WEBHOOK_URL),
   webhookSecret: (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim(),
   xloopSiteUrl: normalizeUrl(process.env.XLOOP_SITE_URL || 'https://xloop-rose.vercel.app'),

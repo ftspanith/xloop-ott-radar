@@ -21,6 +21,8 @@ services:
         sync: false
       - key: TELEGRAM_WEBHOOK_SECRET
         generateValue: true
+      - key: HYBRID_COLLECTOR_ONLY
+        value: "1"
       - key: TMDB_DISCOVER_REGIONS
         value: IN
       - key: WATCHMODE_REGIONS

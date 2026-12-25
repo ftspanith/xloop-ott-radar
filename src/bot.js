@@ -345,6 +345,12 @@ export function createBot({
 
   bot.command('start', async (ctx) => {
     await ensureSubscriber(ctx);
+    if (isAdmin(ctx.from?.id)) {
+      void retryTelegramCall(
+        () => bot.api.setMyCommands([...ADMIN_MENU_COMMANDS], { scope: { type: 'chat', chat_id: ctx.from.id } }),
+        { attempts: 2, delayMs: 500 },
+      ).catch(() => {});
+    }
     const welcome = [
       `<b>Welcome to ${escapeHtml(config.botName)}</b>`,
       'India + worldwide OTT release tracker and live streaming checker.',
