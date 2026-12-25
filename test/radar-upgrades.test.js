@@ -289,18 +289,25 @@ test('role separation, instant /check, HTTP health, webhook secret verification,
   assert.equal(parsed.counts.titles, 1);
 
   let whStatus = 0;
-  const whHandler = createWebhookHandler({ getRuntime: async () => bot, webhookSecret: 'sec123' });
+  const whBg = [];
+  const whHandler = createWebhookHandler({
+    getRuntime: async () => bot,
+    webhookSecret: 'sec123',
+    scheduleBackground: (p) => whBg.push(p),
+  });
   await whHandler({ method: 'POST', url: '/api/telegram', headers: { 'x-telegram-bot-api-secret-token': 'wrong' }, body: {} }, {
     set statusCode(v) { whStatus = v; },
     end() {},
   });
   assert.equal(whStatus, 401);
 
-  // Webhook acknowledges with 200 even if bot.handleUpdate throws internally so Telegram's queue never stalls.
+  // Webhook acknowledges immediately via waitUntil/scheduleBackground and absorbs internal BotError without returning 500.
   let errWhStatus = 0;
+  const errBg = [];
   const errWhHandler = createWebhookHandler({
     getRuntime: async () => ({ async handleUpdate() { throw new Error('Simulated BotError'); } }),
     webhookSecret: 'sec123',
+    scheduleBackground: (p) => errBg.push(p),
   });
   await errWhHandler({ method: 'POST', url: '/api/telegram', headers: { 'x-telegram-bot-api-secret-token': 'sec123' }, body: { update_id: 99 } }, {
     setHeader() {},
@@ -308,6 +315,7 @@ test('role separation, instant /check, HTTP health, webhook secret verification,
     end() {},
   });
   assert.equal(errWhStatus, 200);
+  await Promise.all(errBg);
 
   // TMDB client automatically retries transient ECONNRESET failures.
   let tmdbCalls = 0;

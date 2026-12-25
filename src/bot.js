@@ -699,23 +699,26 @@ export function createBot({
   bot.command('scan', async (ctx) => {
     if (!isAdmin(ctx.from?.id)) return ctx.reply('This command is available to administrators only.');
     const statusMsg = await ctx.reply('<i>Running catalogue sync (TMDB Trending, India OTT Discover, Watchlists)...</i>', { parse_mode: 'HTML' });
-    const stats = await runCatalogSyncFn(bot);
-    const text = [
-      '<b>Catalogue Sync Finished (Admin Only)</b>',
-      '',
-      `<b>Status:</b> ${escapeHtml(stats.status)}`,
-      `<b>TMDB Trending:</b> ${stats.tmdbScanned} scanned`,
-      `<b>India/Region OTT Discover:</b> ${stats.discoverScanned} scanned`,
-      `<b>Subscriber Watchlists:</b> ${stats.watchlistScanned} scanned`,
-      `<b>Watchmode Catalog:</b> ${stats.watchmodeScanned} scanned`,
-      '',
-      formatTipFooter(pickTip('status', 0)),
-    ].join('\n');
-    try {
-      await bot.api.editMessageText(ctx.chat.id, statusMsg.message_id, text, { parse_mode: 'HTML' });
-    } catch {
-      await ctx.reply(text, { parse_mode: 'HTML' });
-    }
+    deferWork((async () => {
+      try {
+        const stats = await runCatalogSyncFn(bot);
+        const text = [
+          '<b>Catalogue Sync Finished (Admin Only)</b>',
+          '',
+          `<b>Status:</b> ${escapeHtml(stats.status)}`,
+          `<b>TMDB Trending:</b> ${stats.tmdbScanned} scanned`,
+          `<b>India/Region OTT Discover:</b> ${stats.discoverScanned} scanned`,
+          `<b>Subscriber Watchlists:</b> ${stats.watchlistScanned} scanned`,
+          `<b>Watchmode Catalog:</b> ${stats.watchmodeScanned} scanned`,
+          '',
+          formatTipFooter(pickTip('status', 0)),
+        ].join('\n');
+        await bot.api.editMessageText(ctx.chat.id, statusMsg.message_id, text, { parse_mode: 'HTML' }).catch(() => ctx.reply(text, { parse_mode: 'HTML' }));
+      } catch (err) {
+        const errText = `Catalogue sync failed: ${escapeHtml(err?.message || 'Unknown error')}`;
+        await bot.api.editMessageText(ctx.chat.id, statusMsg.message_id, errText, { parse_mode: 'HTML' }).catch(() => ctx.reply(errText, { parse_mode: 'HTML' }));
+      }
+    })());
   });
 
   bot.command('broadcast', async (ctx) => {

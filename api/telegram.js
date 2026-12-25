@@ -28,7 +28,11 @@ async function getBotRuntime() {
   }
 }
 
-export function createWebhookHandler({ getRuntime = getBotRuntime, webhookSecret = config.webhookSecret } = {}) {
+export function createWebhookHandler({
+  getRuntime = getBotRuntime,
+  webhookSecret = config.webhookSecret,
+  scheduleBackground = waitUntil,
+} = {}) {
   return async function handler(req, res) {
     if (req.method === 'GET') {
       res.statusCode = 200;
@@ -56,23 +60,25 @@ export function createWebhookHandler({ getRuntime = getBotRuntime, webhookSecret
       return;
     }
 
-    try {
-      const bot = await getRuntime();
+    const work = (async () => {
       try {
+        const bot = await getRuntime();
         await bot.handleUpdate(update);
       } catch (botError) {
-        // Never allow handler/upstream transient failures to return HTTP 500 to Telegram
-        // and lock the pending update queue into a permanent retry storm.
         console.error('[ott-radar-update-error]', botError?.stack || botError?.message || botError);
       }
-      res.statusCode = 200;
-      res.setHeader('content-type', 'text/plain');
-      res.end('OK');
-    } catch (error) {
-      console.error('[ott-radar-runtime-error]', error?.stack || error?.message || error);
-      res.statusCode = Number(error?.statusCode) || 500;
-      res.end(res.statusCode === 500 ? 'Webhook processing failed' : error.message);
+    })();
+
+    if (typeof scheduleBackground === 'function') {
+      scheduleBackground(work);
+    } else {
+      await work;
     }
+
+    res.statusCode = 200;
+    res.setHeader('content-type', 'text/plain');
+    res.setHeader('cache-control', 'no-store');
+    res.end('OK');
   };
 }
 
