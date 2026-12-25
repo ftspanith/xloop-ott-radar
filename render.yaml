@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: xloop-ott-radar
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev --no-audit --no-fund && npm run check && npm test
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DATABASE
+        value: ott_radar
+      - key: TMDB_READ_ACCESS_TOKEN
+        sync: false
+      - key: TMDB_API_KEY
+        sync: false
+      - key: ADMIN_TELEGRAM_IDS
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        generateValue: true
+      - key: TMDB_DISCOVER_REGIONS
+        value: IN
+      - key: WATCHMODE_REGIONS
+        value: IN,US,GB
+      - key: XLOOP_SITE_URL
+        value: https://xloop-rose.vercel.app
