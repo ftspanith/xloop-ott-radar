@@ -205,9 +205,17 @@ export function createBot({
   tmdbClient = defaultTmdb,
   runCatalogSyncFn = defaultRunCatalogSync,
   notifyRealtimeFn = defaultNotifyRealtime,
+  scheduleBackground = null,
 } = {}) {
   const bot = new Bot(config.telegramToken);
   const dbRef = () => dbOverride || getDatabase();
+  const deferWork = (promise) => {
+    const safePromise = Promise.resolve(promise).catch((error) => {
+      console.error('[background-task]', error?.message || error);
+    });
+    if (typeof scheduleBackground === 'function') scheduleBackground(safePromise);
+    return safePromise;
+  };
 
   async function sendChanges(ctx, query, heading, tipSituation = 'today') {
     const db = dbRef();
@@ -539,8 +547,7 @@ export function createBot({
       `Added <b>${escapeHtml(name)}</b> to your watchlist.\n\n${formatTipFooter(pickTip('watchlist', tmdbId))}`,
       { parse_mode: 'HTML' },
     );
-    try { await scanTmdbTitle({ ...item, id: tmdbId }, mediaType, { bot, notify: true }); }
-    catch (error) { console.error(`[watchlist-scan] ${tmdbId}: ${error.message}`); }
+    deferWork(scanTmdbTitle({ ...item, id: tmdbId }, mediaType, { bot, notify: true }));
   });
 
   bot.callbackQuery(/^rm:(movie|tv):(\d+)$/, async (ctx) => {
@@ -581,8 +588,7 @@ export function createBot({
       `Added <b>${escapeHtml(title)}</b> to your watchlist.\n\n${formatTipFooter(pickTip('watchlist', item.id))}`,
       { parse_mode: 'HTML' },
     );
-    try { await scanTmdbTitle(item, mediaType, { bot, notify: true }); }
-    catch (error) { console.error(`[watchlist-scan] ${item.id}: ${error.message}`); }
+    deferWork(scanTmdbTitle(item, mediaType, { bot, notify: true }));
   });
 
   bot.command('remove', async (ctx) => {

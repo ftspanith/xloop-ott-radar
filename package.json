@@ -16,6 +16,7 @@
     "sync-commands": "node scripts/sync-telegram.js"
   },
   "dependencies": {
+    "@vercel/functions": "^4.0.8",
     "dotenv": "^16.4.7",
     "grammy": "^1.36.3",
     "mongodb": "^6.13.0"

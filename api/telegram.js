@@ -1,3 +1,4 @@
+import { waitUntil } from '@vercel/functions';
 import { config } from '../src/config.js';
 import { connectDatabase } from '../src/db.js';
 import { createBot } from '../src/bot.js';
@@ -10,7 +11,7 @@ async function getBotRuntime() {
   if (!botPromise) {
     botPromise = (async () => {
       await connectDatabase();
-      const bot = createBot();
+      const bot = createBot({ scheduleBackground: waitUntil });
       try {
         bot.botInfo = await retryTelegramCall(() => bot.api.getMe(), { attempts: 3, delayMs: 600 });
       } catch (error) {

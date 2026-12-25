@@ -4,7 +4,7 @@ import { configureDnsOrder, retryAsync } from '../http-helpers.js';
 const BASE = 'https://api.themoviedb.org/3';
 configureDnsOrder();
 
-export function createTmdbClient({ fetchImpl = globalThis.fetch, retryAttempts = 3, retryDelayMs = 450 } = {}) {
+export function createTmdbClient({ fetchImpl = globalThis.fetch, retryAttempts = 3, retryDelayMs = 450, timeoutMs = 0 } = {}) {
   async function request(path, params = {}) {
     const url = new URL(`${BASE}${path}`);
     for (const [key, value] of Object.entries(params)) {
@@ -19,9 +19,13 @@ export function createTmdbClient({ fetchImpl = globalThis.fetch, retryAttempts =
       throw new Error('TMDB credentials are not configured.');
     }
 
+    const perAttemptMs = Number(timeoutMs) > 0
+      ? Number(timeoutMs)
+      : Math.min(config.httpTimeoutMs, 6500);
+
     return retryAsync(async () => {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), config.httpTimeoutMs);
+      const timeout = setTimeout(() => controller.abort(), perAttemptMs);
       try {
         const response = await fetchImpl(url, { headers, signal: controller.signal });
         if (!response.ok) {
