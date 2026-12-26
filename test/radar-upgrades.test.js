@@ -2,13 +2,17 @@ import './setup-env.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { config, validateConfig, FOOTER, ADMIN_BYLINE } from '../src/config.js';
-import { formatAvailabilityReport } from '../src/utils/format.js';
+import { formatAvailabilityReport, getPosterUrl } from '../src/utils/format.js';
 import { formatAnnouncement, pickTip } from '../src/services/branding.js';
+import { buildRadarProgressText, renderRadarBar, startRadarProgress } from '../src/services/radar-ui.js';
 import { reconcileOffers } from '../src/services/catalog-sync.js';
 import { createBot, buildUserHelpText, PUBLIC_COMMANDS, ADMIN_ONLY_COMMANDS } from '../src/bot.js';
 import { createTmdbClient } from '../src/sources/tmdb.js';
+import { createOmdbClient } from '../src/sources/omdb.js';
+import { createXloopSiteClient } from '../src/sources/xloop-site.js';
 import { createRequestHandler } from '../src/server.js';
 import { createWebhookHandler } from '../api/telegram.js';
+import { createCronHandler } from '../api/cron.js';
 import { retryTelegramCall, isTransientTelegramError, safeSecretMatch } from '../src/http-helpers.js';
 
 function createInMemoryRadarDb(initial = {}) {
@@ -119,6 +123,17 @@ test('formatAvailabilityReport and formatAnnouncement use clean zero-emoji UI wi
     },
     mediaType: 'movie',
     externalIds: { imdb_id: 'tt0468569' },
+    omdbData: {
+      imdbRating: '9.1',
+      rottenTomatoes: '94%',
+      rated: 'PG-13',
+      languages: 'English, Mandarin',
+    },
+    xloopMatch: {
+      matched: true,
+      watchUrl: 'https://xloop-rose.vercel.app/watch.html?id=123',
+      quality: '4K HEVC',
+    },
     providersByRegion: {
       IN: {
         link: 'https://www.justwatch.com/in/movie/the-dark-knight',
@@ -129,6 +144,11 @@ test('formatAvailabilityReport and formatAnnouncement use clean zero-emoji UI wi
     regions: ['IN', 'US'],
   });
   assert.ok(html.includes('<b>The Dark Knight (2008)</b>'));
+  assert.ok(html.includes('IMDb 9.1/10'));
+  assert.ok(html.includes('RT 94%'));
+  assert.ok(html.includes('PG-13'));
+  assert.ok(html.includes('<i>Languages: English, Mandarin</i>'));
+  assert.ok(html.includes('https://xloop-rose.vercel.app/watch.html?id=123'));
   assert.ok(html.includes('<b>[ IN ]</b>'));
   assert.ok(html.includes('<b>Stream:</b> Netflix, JioHotstar'));
   assert.ok(html.includes('<b>Rent:</b> Apple TV'));
@@ -140,6 +160,84 @@ test('formatAvailabilityReport and formatAnnouncement use clean zero-emoji UI wi
   assert.ok(announcement.includes('<b>Announcement</b>'));
   assert.ok(announcement.includes('</blockquote>\n<b>From admin @Janigaduu</b>'));
   assert.ok(pickTip('check', 0).length > 10);
+
+  // Poster fallback supports TMDB poster, OMDb m.media-amazon.com fallback, and TMDB backdrop fallback.
+  assert.equal(getPosterUrl({ poster_path: '/abc.jpg' }), 'https://image.tmdb.org/t/p/w500/abc.jpg');
+  assert.equal(
+    getPosterUrl({ omdb_poster: 'https://m.media-amazon.com/images/M/MV5BMTMx.jpg' }),
+    'https://m.media-amazon.com/images/M/MV5BMTMx.jpg',
+  );
+  assert.equal(getPosterUrl({ backdrop_path: '/bg.jpg' }), 'https://image.tmdb.org/t/p/w780/bg.jpg');
+});
+
+test('OMDb, Xloop Site matching, radar animations, and compact poster caption bounds work properly', async () => {
+  const omdbClient = createOmdbClient({
+    apiKey: 'demo-key',
+    fetchImpl: async () => ({
+      ok: true,
+      async json() {
+        return {
+          Response: 'True',
+          imdbID: 'tt0468569',
+          imdbRating: '9.1',
+          imdbVotes: '3,000,000',
+          Rated: 'PG-13',
+          Runtime: '152 min',
+          Language: 'English, Telugu',
+          Poster: 'https://m.media-amazon.com/images/M/sample.jpg',
+          Ratings: [{ Source: 'Rotten Tomatoes', Value: '94%' }],
+        };
+      },
+    }),
+  });
+  const omdbRes = await omdbClient.lookup({ imdbId: 'tt0468569' });
+  assert.equal(omdbRes.imdbRating, '9.1');
+  assert.equal(omdbRes.rottenTomatoes, '94%');
+  assert.equal(omdbRes.posterUrl, 'https://m.media-amazon.com/images/M/sample.jpg');
+
+  const siteClient = createXloopSiteClient({
+    siteUrl: 'https://xloop-rose.vercel.app',
+    fetchImpl: async () => ({
+      ok: true,
+      async json() {
+        return {
+          results: [
+            { _id: 'abc123', title: 'Kalki', tmdbId: '610096', type: 'movie', year: 2019, quality: '1080p' },
+          ],
+        };
+      },
+    }),
+  });
+  const siteMatch = await siteClient.findTitle({ title: 'Kalki', tmdbId: 610096, mediaType: 'movie' });
+  assert.equal(siteMatch.matched, true);
+  assert.equal(siteMatch.watchUrl, 'https://xloop-rose.vercel.app/watch.html?id=abc123');
+
+  assert.equal(renderRadarBar(50, 10), '[▓▓▓▓▓░░░░░] 50%');
+  const frameText = buildRadarProgressText({ mode: 'check', stageIndex: 1, frameIndex: 1, query: 'Kalki' });
+  assert.ok(frameText.includes('Scanning OTT'));
+  assert.ok(frameText.includes('58%'));
+  assert.ok(frameText.includes('</blockquote>\n<b>Powered by @Janigaduu</b>'));
+
+  const mockOps = [];
+  const mockCtx = {
+    chat: { id: 777 },
+    api: {
+      async editMessageText(chatId, messageId, text) { mockOps.push({ op: 'edit', chatId, messageId, text }); },
+      async deleteMessage(chatId, messageId) { mockOps.push({ op: 'delete', chatId, messageId }); },
+    },
+    async reply(text) {
+      mockOps.push({ op: 'reply', text });
+      return { chat: { id: 777 }, message_id: 55 };
+    },
+  };
+  const progress = await startRadarProgress(mockCtx, { mode: 'check', query: 'Kalki' });
+  await progress.step(1, { minGapMs: 0 });
+  await progress.step(2, { minGapMs: 0 });
+  await progress.cleanup();
+  assert.ok(mockOps.some((x) => x.op === 'reply' && x.text.includes('Searching TMDB')));
+  assert.ok(mockOps.some((x) => x.op === 'edit' && x.text.includes('Scanning OTT')));
+  assert.ok(mockOps.some((x) => x.op === 'edit' && x.text.includes('Building Card')));
+  assert.ok(mockOps.some((x) => x.op === 'delete' && x.messageId === 55));
 });
 
 test('reconcileOffers establishes clean baseline on first scan and invokes notify callback on subsequent additions and removals', async () => {
@@ -255,8 +353,116 @@ test('role separation, instant /check, HTTP health, webhook secret verification,
       entities: [{ offset: 0, length: 6, type: 'bot_command' }],
     },
   });
-  assert.ok(apiCalls.some((c) => (c.method === 'sendMessage' || c.method === 'sendPhoto')
+  assert.ok(apiCalls.some((c) => (c.method === 'sendMessage' || c.method === 'sendPhoto' || c.method === 'editMessageText')
     && String(c.payload.text || c.payload.caption || '').includes('Netflix, JioHotstar')));
+
+  // Long multi-region OTT check still sends the Poster Photo (< 960 chars caption) + overflow breakdown.
+  const posterCalls = [];
+  const posterBot = createBot({
+    dbOverride: db,
+    omdbClient: { enabled: true, async lookup() { return { imdbRating: '8.9', rottenTomatoes: '92%', posterUrl: 'https://m.media-amazon.com/images/M/fallback.jpg' }; } },
+    xloopSiteClient: { enabled: true, async findTitle() { return { matched: true, id: 'x1', watchUrl: 'https://xloop-rose.vercel.app/watch.html?id=x1', quality: '4K' }; } },
+    tmdbClient: {
+      async search() { return [{ id: 202, media_type: 'movie', title: 'Big Multi Region Film' }]; },
+      async details() {
+        return {
+          id: 202,
+          title: 'Big Multi Region Film',
+          release_date: '2026-01-01',
+          poster_path: '/poster202.jpg',
+          vote_average: 8.8,
+          genres: [{ name: 'Action' }, { name: 'Sci-Fi' }],
+        };
+      },
+      async externalIds() { return { imdb_id: 'tt9999999' }; },
+      async watchProviders() {
+        const longProviders = Array.from({ length: 12 }, (_, i) => ({ provider_name: `Super Streaming Provider ${i + 1}` }));
+        return {
+          results: {
+            IN: { link: 'https://www.justwatch.com/in/movie/big', flatrate: longProviders, rent: longProviders },
+            US: { link: 'https://www.justwatch.com/us/movie/big', flatrate: longProviders, rent: longProviders },
+            GB: { link: 'https://www.justwatch.com/uk/movie/big', flatrate: longProviders, rent: longProviders },
+          },
+        };
+      },
+    },
+  });
+  posterBot.botInfo = { id: 99, is_bot: true, first_name: 'Xloop OTT RADAR', username: 'XloopOTTRadarBot' };
+  posterBot.api.config.use(async (_prev, method, payload) => {
+    posterCalls.push({ method, payload });
+    return { ok: true, result: { message_id: posterCalls.length, chat: { id: payload.chat_id } } };
+  });
+  await posterBot.handleUpdate({
+    update_id: 21,
+    message: {
+      message_id: 21,
+      date: 1700000005,
+      chat: { id: 500, type: 'private' },
+      from: { id: 500, is_bot: false, first_name: 'Tester' },
+      text: '/check Big Multi Region Film',
+      entities: [{ offset: 0, length: 6, type: 'bot_command' }],
+    },
+  });
+  const photoCall = posterCalls.find((c) => c.method === 'sendPhoto');
+  assert.ok(photoCall, 'Expected /check to always send sendPhoto when a poster exists');
+  assert.equal(photoCall.payload.photo, 'https://image.tmdb.org/t/p/w500/poster202.jpg');
+  assert.ok(photoCall.payload.caption.length <= 1024);
+  assert.ok(JSON.stringify(photoCall.payload.reply_markup).includes('https://xloop-rose.vercel.app/watch.html?id=x1'));
+
+  // /trending and /upcoming live commands
+  const feedBot = createBot({
+    dbOverride: db,
+    tmdbClient: {
+      async trending() { return { results: [{ id: 1, media_type: 'movie', title: 'Trending Film', release_date: '2026-02-01', vote_average: 7.9 }] }; },
+      async upcoming() { return { results: [{ id: 2, title: 'Upcoming Film IN', release_date: '2026-03-01' }] }; },
+      async onTheAir() { return { results: [{ id: 3, name: 'On Air Show', first_air_date: '2026-03-05' }] }; },
+      async search() { return []; },
+      async details() { return {}; },
+      async externalIds() { return {}; },
+      async watchProviders() { return { results: {} }; },
+    },
+  });
+  feedBot.botInfo = { id: 99, is_bot: true, first_name: 'Xloop OTT RADAR', username: 'XloopOTTRadarBot' };
+  const feedCalls = [];
+  feedBot.api.config.use(async (_prev, method, payload) => {
+    feedCalls.push({ method, payload });
+    return { ok: true, result: { message_id: feedCalls.length, chat: { id: payload.chat_id } } };
+  });
+  for (const cmd of ['/trending', '/upcoming']) {
+    await feedBot.handleUpdate({
+      update_id: 30,
+      message: {
+        message_id: 30,
+        date: 1700000010,
+        chat: { id: 500, type: 'private' },
+        from: { id: 500, is_bot: false, first_name: 'Tester' },
+        text: cmd,
+        entities: [{ offset: 0, length: cmd.length, type: 'bot_command' }],
+      },
+    });
+  }
+  assert.ok(feedCalls.some((c) => String(c.payload.text || '').includes('Trending Film')));
+  assert.ok(feedCalls.some((c) => String(c.payload.text || '').includes('Upcoming Film IN')));
+
+  // Cron endpoint enforces secret and runs sync cleanly
+  let cronDenied = 0;
+  let cronOk = 0;
+  const cronHandler = createCronHandler({
+    connectDb: async () => db,
+    makeBot: () => bot,
+    syncCatalog: async () => ({ status: 'ok', tmdbScanned: 5 }),
+    cronSecret: 'cron-secret-123',
+  });
+  await cronHandler({ headers: {} }, { setHeader() {}, set statusCode(v) { cronDenied = v; }, end() {} });
+  assert.equal(cronDenied, 401);
+  let cronBody = '';
+  await cronHandler({ headers: { authorization: 'Bearer cron-secret-123' } }, {
+    setHeader() {},
+    set statusCode(v) { cronOk = v; },
+    end(v) { cronBody = v; },
+  });
+  assert.equal(cronOk, 200);
+  assert.equal(JSON.parse(cronBody).result.tmdbScanned, 5);
 
   // Non-admin /scan must be blocked
   const beforeLen = apiCalls.length;

@@ -45,6 +45,12 @@ export function createTmdbClient({ fetchImpl = globalThis.fetch, retryAttempts =
     async trending(page = 1) {
       return request('/trending/all/week', { language: 'en-US', page });
     },
+    async upcoming({ region = 'IN', page = 1 } = {}) {
+      return request('/movie/upcoming', { language: 'en-US', region: String(region || 'IN').toUpperCase(), page });
+    },
+    async onTheAir({ page = 1 } = {}) {
+      return request('/tv/on_the_air', { language: 'en-US', page });
+    },
     async discoverOtt({ mediaType = 'movie', region = 'IN', originalLanguage = '', page = 1 } = {}) {
       const path = mediaType === 'tv' ? '/discover/tv' : '/discover/movie';
       return request(path, {

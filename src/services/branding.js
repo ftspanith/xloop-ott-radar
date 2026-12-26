@@ -36,6 +36,18 @@ export const SITUATIONAL_TIPS = Object.freeze({
     'Collector scans TMDB trending, India OTT discovery, and all active subscriber watchlists.',
     'Use /prefs to customize alerts, daily digest, and region focus.',
   ]),
+  digest: Object.freeze([
+    'Morning digest summarizes verified arrivals and departures from the past 24 hours.',
+    'Tap /prefs anytime to switch between India-only or India + global notifications.',
+  ]),
+  trending: Object.freeze([
+    'Tap Check OTT next to any trending title to see streaming apps, IMDb ratings, and Xloop availability.',
+    'Send /upcoming to inspect upcoming India releases or /in for India-only OTT updates.',
+  ]),
+  upcoming: Object.freeze([
+    'Dates follow official TMDB India release calendars and verified Watchmode departure schedules.',
+    'Add upcoming titles to your /watchlist so OTT RADAR alerts you as soon as streaming drops.',
+  ]),
   empty: Object.freeze([
     'No stored change matches yet — try /check TITLE to inspect live TMDB availability directly.',
     'First collector passes establish clean snapshots before detecting new arrivals and removals.',

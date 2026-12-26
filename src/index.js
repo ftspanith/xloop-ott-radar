@@ -24,15 +24,27 @@ async function main() {
   const collectorOnly = Boolean(config.hybridCollectorOnly);
   const httpServer = config.port ? startHttpServer({ bot, webhookEnabled: useWebhook }) : null;
 
-  await runCatalogSync(bot);
-  let lastDigestKey = '';
-  const collectorTimer = setInterval(async () => {
+  let syncInflight = false;
+  const triggerSync = async (label = 'scheduled') => {
+    if (syncInflight) return null;
+    syncInflight = true;
     try {
       const result = await runCatalogSync(bot);
-      console.log('[collector]', result);
+      console.log(`[collector:${label}]`, result);
+      return result;
     } catch (error) {
-      console.error('[collector]', error);
+      console.error(`[collector:${label}]`, error);
+      return null;
+    } finally {
+      syncInflight = false;
     }
+  };
+
+  // Start timers immediately so startup/health never blocks on TMDB scans.
+  void triggerSync('startup');
+  let lastDigestKey = '';
+  const collectorTimer = setInterval(() => {
+    void triggerSync('interval');
   }, config.pollIntervalMinutes * 60 * 1000);
 
   const digestTimer = setInterval(async () => {

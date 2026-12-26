@@ -2,10 +2,14 @@
   "version": 2,
   "rewrites": [
     { "source": "/health", "destination": "/api/health" },
-    { "source": "/telegram", "destination": "/api/telegram" }
+    { "source": "/telegram", "destination": "/api/telegram" },
+    { "source": "/cron", "destination": "/api/cron" }
   ],
   "functions": {
     "api/telegram.js": {
+      "maxDuration": 60
+    },
+    "api/cron.js": {
       "maxDuration": 60
     },
     "api/health.js": {

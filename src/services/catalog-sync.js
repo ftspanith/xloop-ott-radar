@@ -36,6 +36,20 @@ export function tmdbOffers(providerResult) {
   return rows;
 }
 
+async function runPool(items, concurrency, worker) {
+  if (!Array.isArray(items) || !items.length) return;
+  let index = 0;
+  const count = Math.max(1, Math.min(Number(concurrency) || 1, items.length));
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (index < items.length) {
+        const current = items[index++];
+        await worker(current);
+      }
+    }),
+  );
+}
+
 async function saveTitle({ item, mediaType, source = 'tmdb', externalId = null, dbOverride = null }) {
   const db = dbOverride || getDatabase();
   const title = titleText(item);
@@ -71,8 +85,12 @@ async function saveTitle({ item, mediaType, source = 'tmdb', externalId = null, 
 export async function reconcileOffers(title, offers, { source, notify = null, dbOverride = null, recordChangeFn = recordChange } = {}) {
   const db = dbOverride || getDatabase();
   const titleId = title.title_id;
-  const existing = await db.collection('availability').find({ title_id: titleId, source, is_current: true }).toArray();
-  const existingByKey = new Map(existing.map((item) => [item.snapshot_key, item]));
+  const availabilityCol = db.collection('availability');
+
+  // Load all snapshots for this title+source in 1 single query (instead of N findOne roundtrips).
+  const allRows = await availabilityCol.find({ title_id: titleId, source }).toArray();
+  const allByKey = new Map(allRows.map((item) => [item.snapshot_key, item]));
+  const existingCurrentByKey = new Map(allRows.filter((item) => item.is_current === true).map((item) => [item.snapshot_key, item]));
   const incomingByKey = new Map();
 
   for (const offer of offers) {
@@ -82,40 +100,45 @@ export async function reconcileOffers(title, offers, { source, notify = null, db
 
   const dbTitle = await db.collection('titles').findOne({ canonical_key: title.canonical_key });
   const hasBaseline = dbTitle?.source_baselines?.[source] === true;
+  const now = new Date();
+  const bulkOps = [];
+  const pendingChanges = [];
 
   for (const [snapshotKey, offer] of incomingByKey) {
-    const previous = existingByKey.get(snapshotKey);
-    const historical = previous ? null : await db.collection('availability').findOne({ snapshot_key: snapshotKey });
+    const previous = existingCurrentByKey.get(snapshotKey);
+    const historical = previous ? null : allByKey.get(snapshotKey);
     const withdrawnFromSameType = hasBaseline
-      ? [...existingByKey.values()].find((row) =>
+      ? [...existingCurrentByKey.values()].find((row) =>
         !incomingByKey.has(row.snapshot_key) && row.region === offer.region
         && row.offer_type === offer.offer_type && row.platform_id !== offer.platform_id)
       : null;
 
-    await db.collection('availability').updateOne(
-      { snapshot_key: snapshotKey },
-      {
-        $set: {
-          ...offer,
-          title_id: titleId,
-          canonical_key: title.canonical_key,
-          title: title.title,
-          media_type: title.media_type,
-          source,
-          is_current: true,
-          checked_at: new Date(),
-          last_seen_at: new Date(),
+    bulkOps.push({
+      updateOne: {
+        filter: { snapshot_key: snapshotKey },
+        update: {
+          $set: {
+            ...offer,
+            title_id: titleId,
+            canonical_key: title.canonical_key,
+            title: title.title,
+            media_type: title.media_type,
+            source,
+            is_current: true,
+            checked_at: now,
+            last_seen_at: now,
+          },
+          $setOnInsert: { first_seen_at: now },
         },
-        $setOnInsert: { first_seen_at: new Date() },
+        upsert: true,
       },
-      { upsert: true },
-    );
+    });
 
     if (hasBaseline && !previous) {
       const changeType = historical?.is_current === false
         ? 'catalogue_return'
         : withdrawnFromSameType ? 'platform_transfer' : 'catalogue_addition';
-      const change = await recordChangeFn({
+      pendingChanges.push({
         change_type: changeType,
         title_id: titleId,
         canonical_key: title.canonical_key,
@@ -143,18 +166,20 @@ export async function reconcileOffers(title, offers, { source, notify = null, db
             ? 'Previously observed availability has returned in the latest catalogue snapshot.'
             : 'New availability observed compared with this title’s saved baseline.',
       });
-      if (change && typeof notify === 'function') await notify(change);
     }
   }
 
   if (hasBaseline) {
-    for (const [snapshotKey, previous] of existingByKey) {
+    for (const [snapshotKey, previous] of existingCurrentByKey) {
       if (incomingByKey.has(snapshotKey)) continue;
-      await db.collection('availability').updateOne(
-        { snapshot_key: snapshotKey },
-        { $set: { is_current: false, removed_observed_at: new Date(), checked_at: new Date() } },
-      );
-      const change = await recordChangeFn({
+      bulkOps.push({
+        updateOne: {
+          filter: { snapshot_key: snapshotKey },
+          update: { $set: { is_current: false, removed_observed_at: now, checked_at: now } },
+          upsert: false,
+        },
+      });
+      pendingChanges.push({
         change_type: 'catalogue_removal',
         title_id: titleId,
         canonical_key: title.canonical_key,
@@ -176,36 +201,55 @@ export async function reconcileOffers(title, offers, { source, notify = null, db
         confidence: 'probable',
         notes: 'Provider is no longer present in the latest catalogue snapshot. This is not an announced expiry date.',
       });
-      if (change && typeof notify === 'function') await notify(change);
+    }
+  }
+
+  if (bulkOps.length) {
+    if (typeof availabilityCol.bulkWrite === 'function') {
+      await availabilityCol.bulkWrite(bulkOps, { ordered: false });
+    } else {
+      for (const op of bulkOps) {
+        await availabilityCol.updateOne(op.updateOne.filter, op.updateOne.update, { upsert: op.updateOne.upsert });
+      }
+    }
+  }
+
+  let recordedChanges = 0;
+  for (const input of pendingChanges) {
+    const change = await recordChangeFn(input);
+    if (change) {
+      recordedChanges += 1;
+      if (typeof notify === 'function') await notify(change);
     }
   }
 
   await db.collection('titles').updateOne(
     { canonical_key: title.canonical_key },
-    { $set: { [`source_baselines.${source}`]: true, [`source_checked_at.${source}`]: new Date() } },
+    { $set: { [`source_baselines.${source}`]: true, [`source_checked_at.${source}`]: now } },
   );
+  return { offers: incomingByKey.size, changes: recordedChanges };
 }
 
 export async function scanTmdbTitle(item, mediaType, { bot = null, notify = true } = {}) {
-  const [detail, externalIds] = await Promise.all([
+  const [detail, externalIds, providers] = await Promise.all([
     tmdb.details(mediaType, item.id),
     tmdb.externalIds(mediaType, item.id).catch((error) => {
       console.warn(`[tmdb] external IDs unavailable for ${mediaType}:${item.id}: ${error.message}`);
       return {};
     }),
+    tmdb.watchProviders(mediaType, item.id),
   ]);
   const title = await saveTitle({ item: { ...item, ...detail, external_ids: externalIds }, mediaType, source: 'tmdb' });
-  const providers = await tmdb.watchProviders(mediaType, item.id);
   const offers = tmdbOffers(providers);
-  await reconcileOffers(title, offers, {
+  const { changes } = await reconcileOffers(title, offers, {
     source: 'tmdb',
     notify: notify && bot ? (change) => notifyRealtime(bot, change) : null,
   });
-  return { title: title.title, offers: offers.length, detail, externalIds, providers };
+  return { title: title.title, offers: offers.length, changes, detail, externalIds, providers };
 }
 
 async function runTmdbTrending(bot, seenKeys = new Set()) {
-  let scanned = 0;
+  const targets = [];
   for (let page = 1; page <= config.tmdbTrendingPages; page += 1) {
     const response = await tmdb.trending(page);
     for (const item of response.results || []) {
@@ -214,46 +258,66 @@ async function runTmdbTrending(bot, seenKeys = new Set()) {
       const scanKey = `${mediaType}:${item.id}`;
       if (seenKeys.has(scanKey)) continue;
       seenKeys.add(scanKey);
-      try {
-        await scanTmdbTitle(item, mediaType, { bot, notify: true });
-        scanned += 1;
-      } catch (error) {
-        console.error(`[tmdb] ${item.id} ${titleText(item)}: ${error.message}`);
-      }
+      targets.push({ item, mediaType });
     }
   }
-  return scanned;
+
+  let scanned = 0;
+  let changes = 0;
+  await runPool(targets, config.tmdbSyncConcurrency, async ({ item, mediaType }) => {
+    try {
+      const res = await scanTmdbTitle(item, mediaType, { bot, notify: true });
+      scanned += 1;
+      changes += res.changes || 0;
+    } catch (error) {
+      console.error(`[tmdb] ${item.id} ${titleText(item)}: ${error.message}`);
+    }
+  });
+  return { scanned, changes };
 }
 
 async function runTmdbRegionDiscover(bot, seenKeys = new Set()) {
-  let scanned = 0;
   const regions = config.tmdbDiscoverRegions.length ? config.tmdbDiscoverRegions : ['IN'];
+  const regionalLangs = ['', ...(config.tmdbDiscoverLanguages || [])];
+  const targets = [];
+
   for (const region of regions) {
     for (let page = 1; page <= config.tmdbDiscoverPages; page += 1) {
-      for (const mediaType of ['movie', 'tv']) {
-        let response;
-        try {
-          response = await tmdb.discoverOtt({ mediaType, region, page });
-        } catch (error) {
-          console.warn(`[discover] ${region} ${mediaType} page ${page}: ${error.message}`);
-          continue;
-        }
-        for (const item of response?.results || []) {
-          if (!item?.id) continue;
-          const scanKey = `${mediaType}:${item.id}`;
-          if (seenKeys.has(scanKey)) continue;
-          seenKeys.add(scanKey);
+      for (const lang of regionalLangs) {
+        const mediaTypes = lang ? ['movie'] : ['movie', 'tv'];
+        for (const mediaType of mediaTypes) {
+          let response;
           try {
-            await scanTmdbTitle(item, mediaType, { bot, notify: true });
-            scanned += 1;
+            response = await tmdb.discoverOtt({ mediaType, region, originalLanguage: lang, page });
           } catch (error) {
-            console.error(`[discover] ${item.id} ${titleText(item)}: ${error.message}`);
+            console.warn(`[discover] ${region}/${lang || 'all'} ${mediaType} page ${page}: ${error.message}`);
+            continue;
+          }
+          const sliceLimit = lang ? 8 : 20;
+          for (const item of (response?.results || []).slice(0, sliceLimit)) {
+            if (!item?.id) continue;
+            const scanKey = `${mediaType}:${item.id}`;
+            if (seenKeys.has(scanKey)) continue;
+            seenKeys.add(scanKey);
+            targets.push({ item, mediaType });
           }
         }
       }
     }
   }
-  return scanned;
+
+  let scanned = 0;
+  let changes = 0;
+  await runPool(targets, config.tmdbSyncConcurrency, async ({ item, mediaType }) => {
+    try {
+      const res = await scanTmdbTitle(item, mediaType, { bot, notify: true });
+      scanned += 1;
+      changes += res.changes || 0;
+    } catch (error) {
+      console.error(`[discover] ${item.id} ${titleText(item)}: ${error.message}`);
+    }
+  });
+  return { scanned, changes };
 }
 
 async function runWatchlistSync(bot, seenKeys = new Set()) {
@@ -273,16 +337,19 @@ async function runWatchlistSync(bot, seenKeys = new Set()) {
       targets.push({ id: tmdbId, mediaType, title: entry.title || `TMDB ${tmdbId}` });
     }
   }
+
   let scanned = 0;
-  for (const target of targets.slice(0, 60)) {
+  let changes = 0;
+  await runPool(targets.slice(0, 60), config.tmdbSyncConcurrency, async (target) => {
     try {
-      await scanTmdbTitle({ id: target.id, title: target.title }, target.mediaType, { bot, notify: true });
+      const res = await scanTmdbTitle({ id: target.id, title: target.title }, target.mediaType, { bot, notify: true });
       scanned += 1;
+      changes += res.changes || 0;
     } catch (error) {
       console.error(`[watchlist-sync] ${target.mediaType}:${target.id}: ${error.message}`);
     }
-  }
-  return scanned;
+  });
+  return { scanned, changes };
 }
 
 async function runWatchmode(bot) {
@@ -483,22 +550,41 @@ async function runWatchmodeCalendar(bot) {
   return { releases: releaseCount, leaving: leavingCount };
 }
 
-export async function runCatalogSync(bot) {
+export async function runCatalogSync(bot, { onProgress = null } = {}) {
   const db = getDatabase();
   const started = new Date();
   const seenKeys = new Set();
+  const report = async (idx) => {
+    if (typeof onProgress === 'function') await Promise.resolve(onProgress(idx)).catch(() => {});
+  };
+
   let tmdbScanned = 0;
   let discoverScanned = 0;
   let watchlistScanned = 0;
+  let changesDetected = 0;
   let watchmodeScanned = 0;
   let calendar = { releases: 0, leaving: 0 };
   let watchmodeChanges = { scanned: 0, skipped: true };
   let status = 'ok';
   let errorMessage = null;
+
   try {
-    tmdbScanned = await runTmdbTrending(bot, seenKeys);
-    discoverScanned = await runTmdbRegionDiscover(bot, seenKeys);
-    watchlistScanned = await runWatchlistSync(bot, seenKeys);
+    await report(0);
+    const tmdbRes = await runTmdbTrending(bot, seenKeys);
+    tmdbScanned = tmdbRes.scanned;
+    changesDetected += tmdbRes.changes;
+
+    await report(1);
+    const discoverRes = await runTmdbRegionDiscover(bot, seenKeys);
+    discoverScanned = discoverRes.scanned;
+    changesDetected += discoverRes.changes;
+
+    await report(2);
+    const wlRes = await runWatchlistSync(bot, seenKeys);
+    watchlistScanned = wlRes.scanned;
+    changesDetected += wlRes.changes;
+
+    await report(3);
     watchmodeScanned = await runWatchmode(bot);
     watchmodeChanges = await runWatchmodeChangeFeed(bot);
     calendar = await runWatchmodeCalendar(bot);
@@ -507,18 +593,34 @@ export async function runCatalogSync(bot) {
     errorMessage = error.message;
     console.error('[collector]', error);
   }
+
+  const finished = new Date();
+  const durationMs = finished.getTime() - started.getTime();
   await db.collection('source_runs').insertOne({
     source: 'catalog-sync',
     started_at: started,
-    finished_at: new Date(),
+    finished_at: finished,
+    duration_ms: durationMs,
     tmdb_scanned: tmdbScanned,
     discover_scanned: discoverScanned,
     watchlist_scanned: watchlistScanned,
+    changes_detected: changesDetected,
     watchmode_scanned: watchmodeScanned,
     watchmode_changes: watchmodeChanges,
     calendar,
     status,
     error: errorMessage,
   });
-  return { tmdbScanned, discoverScanned, watchlistScanned, watchmodeScanned, watchmodeChanges, calendar, status };
+
+  return {
+    tmdbScanned,
+    discoverScanned,
+    watchlistScanned,
+    changesDetected,
+    watchmodeScanned,
+    watchmodeChanges,
+    calendar,
+    durationMs,
+    status,
+  };
 }

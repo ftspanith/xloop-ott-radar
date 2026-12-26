@@ -3,10 +3,13 @@ import { ObjectId } from 'mongodb';
 import { config, FOOTER } from './config.js';
 import { getDatabase } from './db.js';
 import { tmdb as defaultTmdb } from './sources/tmdb.js';
+import { omdb as defaultOmdb } from './sources/omdb.js';
+import { xloopSite as defaultXloopSite } from './sources/xloop-site.js';
 import { scanTmdbTitle, runCatalogSync as defaultRunCatalogSync } from './services/catalog-sync.js';
 import { recordChange } from './services/change-service.js';
 import { notifyRealtime as defaultNotifyRealtime } from './services/notifications.js';
 import { formatAnnouncement, formatTipFooter, pickTip } from './services/branding.js';
+import { startRadarProgress } from './services/radar-ui.js';
 import { formatAvailabilityReport, formatChange, getPosterUrl, escapeHtml } from './utils/format.js';
 import { safeObjectId } from './utils/normalize.js';
 import { retryTelegramCall } from './http-helpers.js';
@@ -14,15 +17,17 @@ import { retryTelegramCall } from './http-helpers.js';
 export const PUBLIC_COMMANDS = Object.freeze([
   { command: 'start', description: 'Open Xloop OTT RADAR menu' },
   { command: 'menu', description: 'Browse OTT tracker actions' },
-  { command: 'check', description: 'Check live OTT platforms for a title' },
+  { command: 'check', description: 'Check live OTT platforms & poster for a title' },
   { command: 'search', description: 'Search TMDB and track or check' },
+  { command: 'trending', description: 'Weekly trending titles & quick OTT lookup' },
+  { command: 'upcoming', description: 'Upcoming India & OTT releases' },
   { command: 'today', description: 'Verified updates from last 24h' },
   { command: 'week', description: 'Verified updates from last 7 days' },
   { command: 'in', description: 'India OTT updates (last 7 days)' },
   { command: 'watchlist', description: 'View and manage your watchlist' },
   { command: 'add', description: 'Add a movie or series to watchlist' },
   { command: 'prefs', description: 'Notification & region settings' },
-  { command: 'status', description: 'Collector & database status' },
+  { command: 'status', description: 'Collector, API & database status' },
   { command: 'help', description: 'Show all commands' },
 ]);
 
@@ -43,19 +48,21 @@ export function buildUserHelpText({ admin = false } = {}) {
   const userLines = [
     `<b>${escapeHtml(config.botName)} - Commands</b>`,
     '',
-    '<b>Live Lookup</b>',
-    '/check TITLE - Check India &amp; global OTT platforms right now',
+    '<b>Live Lookup &amp; Posters</b>',
+    '/check TITLE - Check India &amp; global OTT platforms, IMDb score, Xloop link &amp; poster',
+    '/ott TITLE - Shortcut for /check (or just send any title in private chat)',
     '/search TITLE - Search TMDB with Check OTT &amp; Watchlist buttons',
+    '/trending - Live weekly trending movies &amp; series',
     '/menu - Open interactive quick menu',
     '',
     '<b>Catalogue Updates</b>',
     '/today - Changes detected in the last 24 hours',
     '/week - Changes detected in the last 7 days',
-    '/in - India (IN) OTT arrivals &amp; changes',
+    '/in · /india - India (IN) OTT arrivals &amp; changes',
     '/region CC - Filter changes by country code (e.g. US, GB)',
     '/platform NAME - Filter by OTT app (e.g. Netflix, Prime Video)',
     '/upcoming · /leaving · /dubbed · /oldott · /extended',
-    '/status - Collector scan status &amp; totals',
+    '/status - Collector scan telemetry, API health &amp; totals',
     '',
     '<b>Watchlist &amp; Alerts</b>',
     '/watchlist · /add TITLE · /remove TITLE',
@@ -70,7 +77,7 @@ export function buildUserHelpText({ admin = false } = {}) {
   const adminLines = admin ? [
     '',
     '<b>Admin Commands</b>',
-    '/scan - Run TMDB trending + India OTT + Watchlist sync now',
+    '/scan - Run TMDB trending + India regional OTT + Watchlist sync now',
     '/broadcast MSG - Send formatted announcement (From admin @Janigaduu)',
     '/review - List pending evidence reports',
     '/approve ID · /reject ID - Moderate submitted evidence',
@@ -115,10 +122,13 @@ function dateWindow(days) {
 
 function mainMenuKeyboard() {
   return new InlineKeyboard()
-    .text('Today Updates', 'menu:today')
-    .text('Last 7 Days', 'menu:week')
+    .text('Trending Now', 'menu:trending')
+    .text('Upcoming', 'menu:upcoming')
     .row()
+    .text('Today Updates', 'menu:today')
     .text('India (IN) OTT', 'menu:in')
+    .row()
+    .text('Last 7 Days', 'menu:week')
     .text('My Watchlist', 'menu:watchlist')
     .row()
     .text('Preferences', 'menu:prefs')
@@ -158,7 +168,7 @@ function buildPrefsKeyboard(doc = {}) {
     .text('Back to Menu', 'menu:home');
 }
 
-async function replyChunkedHtml(ctx, heading, blocks = [], tipSituation = 'today', extraKeyboard = undefined) {
+async function replyChunkedHtml(ctx, heading, blocks = [], tipSituation = 'today', extraKeyboard = undefined, progress = null) {
   const footer = formatTipFooter(pickTip(tipSituation, blocks.length));
   if (!blocks.length) {
     const emptyText = [
@@ -168,11 +178,13 @@ async function replyChunkedHtml(ctx, heading, blocks = [], tipSituation = 'today
       '',
       formatTipFooter(pickTip('empty', 0)),
     ].join('\n');
-    return ctx.reply(emptyText, {
+    const opts = {
       parse_mode: 'HTML',
       disable_web_page_preview: true,
       ...(extraKeyboard ? { reply_markup: extraKeyboard } : {}),
-    });
+    };
+    if (progress) return progress.replace(emptyText, extraKeyboard ? { reply_markup: extraKeyboard } : {});
+    return ctx.reply(emptyText, opts);
   }
 
   let chunk = `${heading}\n\n`;
@@ -192,17 +204,24 @@ async function replyChunkedHtml(ctx, heading, blocks = [], tipSituation = 'today
   for (let i = 0; i < sentMessages.length; i += 1) {
     const isLast = i === sentMessages.length - 1;
     const body = isLast ? `${sentMessages[i]}\n\n${footer}` : sentMessages[i];
-    await ctx.reply(body, {
-      parse_mode: 'HTML',
-      disable_web_page_preview: true,
-      ...(isLast && extraKeyboard ? { reply_markup: extraKeyboard } : {}),
-    });
+    const markupObj = isLast && extraKeyboard ? { reply_markup: extraKeyboard } : {};
+    if (i === 0 && progress) {
+      await progress.replace(body, markupObj);
+    } else {
+      await ctx.reply(body, {
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        ...markupObj,
+      });
+    }
   }
 }
 
 export function createBot({
   dbOverride = null,
   tmdbClient = defaultTmdb,
+  omdbClient = defaultOmdb,
+  xloopSiteClient = defaultXloopSite,
   runCatalogSyncFn = defaultRunCatalogSync,
   notifyRealtimeFn = defaultNotifyRealtime,
   scheduleBackground = null,
@@ -245,67 +264,129 @@ export function createBot({
     );
   }
 
-  async function renderInstantAvailability(ctx, mediaType, tmdbId, seedItem = null) {
+  async function renderInstantAvailability(ctx, mediaType, tmdbId, seedItem = null, progress = null) {
+    if (progress) await progress.step(1, { minGapMs: 0 });
     const [detail, externalIds, providers] = await Promise.all([
       tmdbClient.details(mediaType, tmdbId).catch(() => seedItem || {}),
       tmdbClient.externalIds(mediaType, tmdbId).catch(() => ({})),
       tmdbClient.watchProviders(mediaType, tmdbId).catch(() => ({ results: {} })),
     ]);
+
     const item = { ...(seedItem || {}), ...(detail || {}), id: tmdbId };
     const title = item.title || item.name || `TMDB ${tmdbId}`;
+    const yearStr = String(item.release_date || item.first_air_date || '').slice(0, 4);
+    const imdbId = externalIds?.imdb_id || item.imdb_id || '';
+
+    if (progress) await progress.step(2, { minGapMs: 0 });
+    const [omdbData, xloopMatch] = await Promise.all([
+      omdbClient?.enabled
+        ? omdbClient.lookup({ imdbId, title, year: yearStr, mediaType }).catch(() => null)
+        : Promise.resolve(null),
+      xloopSiteClient?.enabled
+        ? xloopSiteClient.findTitle({ title, year: yearStr, tmdbId, imdbId, mediaType }).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
     const regions = [...new Set([...config.tmdbDiscoverRegions, ...config.watchmodeRegions])];
-    const report = formatAvailabilityReport({
+    const fullReport = formatAvailabilityReport({
       item,
       mediaType,
       providersByRegion: providers?.results || {},
       regions,
       externalIds,
+      omdbData,
+      xloopMatch,
       tip: pickTip('check', tmdbId),
       footer: FOOTER,
+      maxLength: 3800,
     });
+
     const keyboard = new InlineKeyboard()
       .text('+ Add to Watchlist', `add:${mediaType}:${tmdbId}`)
       .text('Refresh OTT', `check:${mediaType}:${tmdbId}`);
-    if (config.xloopSiteUrl) {
+    if (xloopMatch?.watchUrl) {
+      keyboard.row().url('Watch / Download on Xloop', xloopMatch.watchUrl);
+    } else if (config.xloopSiteUrl) {
       keyboard.row().url('Search on Xloop Site', `${config.xloopSiteUrl}/?q=${encodeURIComponent(title)}`);
     }
 
-    const poster = getPosterUrl(item);
-    if (poster && report.length <= 1000) {
+    const poster = getPosterUrl({ ...item, omdb_poster: omdbData?.posterUrl || null });
+    if (poster) {
+      const caption = fullReport.length <= 1000
+        ? fullReport
+        : formatAvailabilityReport({
+          item,
+          mediaType,
+          providersByRegion: providers?.results || {},
+          regions,
+          externalIds,
+          omdbData,
+          xloopMatch,
+          tip: pickTip('check', tmdbId),
+          footer: FOOTER,
+          maxLength: 960,
+        });
       try {
-        await ctx.replyWithPhoto(poster, { caption: report, parse_mode: 'HTML', reply_markup: keyboard });
+        if (progress) await progress.cleanup();
+        await ctx.replyWithPhoto(poster, {
+          caption,
+          parse_mode: 'HTML',
+          reply_markup: keyboard,
+        });
+        if (fullReport.length > 1000) {
+          await ctx.reply(fullReport, {
+            parse_mode: 'HTML',
+            disable_web_page_preview: true,
+          });
+        }
         return;
       } catch {
-        // Fall through to rich text card when Telegram caption exceeds 1024 or poster host fails.
+        // Fall through to rich text card when Telegram rejects remote poster URL.
       }
     }
-    await ctx.reply(report, {
-      parse_mode: 'HTML',
-      disable_web_page_preview: true,
-      reply_markup: keyboard,
-    });
+
+    if (progress) {
+      await progress.replace(fullReport, { reply_markup: keyboard });
+    } else {
+      await ctx.reply(fullReport, {
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        reply_markup: keyboard,
+      });
+    }
   }
 
   async function sendStatusCard(ctx) {
     const db = dbRef();
-    const [latest, titleCount, changeCount, subscribers] = await Promise.all([
+    const [latest, titleCount, availCount, changeCount, subscribers] = await Promise.all([
       db.collection('source_runs').findOne({ source: 'catalog-sync' }, { sort: { started_at: -1 } }),
       db.collection('titles').countDocuments(),
+      db.collection('availability').countDocuments({ is_current: true }),
       db.collection('changes').countDocuments(),
       db.collection('watchlists').countDocuments({ active: { $ne: false } }),
     ]);
-    const lastRun = latest?.finished_at ? new Date(latest.finished_at).toISOString().replace('T', ' ').slice(0, 19) + ' UTC' : 'Not run yet';
-    const health = latest?.status === 'ok' ? 'OK' : latest?.status || 'Waiting for first scan';
+    const lastRun = latest?.finished_at ? new Date(latest.finished_at).toISOString().replace('T', ' ').slice(0, 19) + ' UTC' : 'Initial sync running';
+    const health = latest?.status === 'ok' ? 'OK' : latest?.status || 'Active';
+    const runDetail = latest
+      ? `${(latest.tmdb_scanned || 0) + (latest.discover_scanned || 0)} titles in ${((latest.duration_ms || 0) / 1000).toFixed(1)}s`
+      : 'Syncing in background';
+    const apis = [
+      `TMDB: ${config.tmdbToken || config.tmdbApiKey ? 'Connected' : 'Missing'}`,
+      `OMDb: ${omdbClient?.enabled ? 'Connected' : 'Off'}`,
+      `Xloop Site: ${xloopSiteClient?.enabled ? 'Connected' : 'Off'}`,
+      `Watchmode: ${config.watchmodeKey ? (config.watchmodePaidFeatures ? 'Paid Feed' : 'Standard') : 'TMDB Mode'}`,
+    ];
     const lines = [
       `<b>${escapeHtml(config.botName)} - Status</b>`,
       '',
-      `<b>Collector:</b> ${escapeHtml(health)}`,
+      `<b>Collector:</b> ${escapeHtml(health)} (${escapeHtml(runDetail)})`,
       `<b>Last scan:</b> ${escapeHtml(lastRun)}`,
       `<b>Tracked titles:</b> ${titleCount}`,
+      `<b>Active OTT offers:</b> ${availCount}`,
       `<b>Detected changes:</b> ${changeCount}`,
       `<b>Active subscribers:</b> ${subscribers}`,
-      `<b>Regions:</b> ${escapeHtml(config.tmdbDiscoverRegions.join(', '))} (Discover) / ${escapeHtml(config.watchmodeRegions.join(', '))}`,
-      `<b>Watchmode feed:</b> ${config.watchmodeKey ? (config.watchmodePaidFeatures ? 'Enabled (Paid feed)' : 'API connected (Standard)') : 'Disabled (TMDB mode)'}`,
+      `<b>Regions:</b> ${escapeHtml(config.tmdbDiscoverRegions.join(', '))} · Languages: ${escapeHtml((config.tmdbDiscoverLanguages || []).join(', ').toUpperCase() || 'ALL')}`,
+      `<b>APIs:</b> ${escapeHtml(apis.join(' | '))}`,
       '',
       formatTipFooter(pickTip('status', titleCount)),
     ];
@@ -368,6 +449,98 @@ export function createBot({
     return ctx.reply(text, opts);
   }
 
+  async function sendTrendingFeed(ctx) {
+    const progress = await startRadarProgress(ctx, { mode: 'trending', query: 'Weekly Trending (IN + Global)' });
+    let data;
+    try {
+      data = await tmdbClient.trending(1);
+    } catch (error) {
+      console.error('[trending]', error?.message || error);
+      return progress.replace(
+        `Could not reach TMDB trending feed right now. Please try again shortly.\n\n<b>${escapeHtml(FOOTER)}</b>`,
+      );
+    }
+    await progress.step(1, { minGapMs: 0 });
+    const items = (data?.results || []).filter((r) => ['movie', 'tv'].includes(r?.media_type)).slice(0, 6);
+    if (!items.length) {
+      return progress.replace(`No trending titles returned right now.\n\n<b>${escapeHtml(FOOTER)}</b>`);
+    }
+    const keyboard = new InlineKeyboard();
+    const lines = items.map((item, idx) => {
+      const name = item.title || item.name || 'Untitled';
+      const year = String(item.release_date || item.first_air_date || '').slice(0, 4) || '—';
+      const score = Number(item.vote_average) > 0 ? ` · TMDB ${Number(item.vote_average).toFixed(1)}` : '';
+      keyboard
+        .text(`${idx + 1}. Check OTT`, `check:${item.media_type}:${item.id}`)
+        .text('+ Watchlist', `add:${item.media_type}:${item.id}`)
+        .row();
+      return `${idx + 1}. <b>${escapeHtml(name)}</b> (${item.media_type === 'tv' ? 'Series' : 'Movie'} · ${year}${score})`;
+    });
+    return progress.replace(
+      [
+        '<b>OTT RADAR - Weekly Trending</b>',
+        '',
+        ...lines,
+        '',
+        formatTipFooter(pickTip('trending', items.length)),
+      ].join('\n'),
+      { reply_markup: keyboard },
+    );
+  }
+
+  async function sendUpcomingFeed(ctx) {
+    const db = dbRef();
+    const stored = await db.collection('changes')
+      .find({ change_type: { $in: ['new_premiere', 'new_season', 'new_episode'] }, release_date: { $gte: new Date().toISOString().slice(0, 10) } })
+      .sort({ release_date: 1 })
+      .limit(10)
+      .toArray();
+    if (stored.length) {
+      return replyChunkedHtml(ctx, '<b>Upcoming OTT Releases</b>', stored.map(formatChange), 'upcoming');
+    }
+
+    const progress = await startRadarProgress(ctx, { mode: 'upcoming', query: 'India (IN) Upcoming Calendar' });
+    let upcomingMovies = [];
+    let onAirShows = [];
+    try {
+      const [mRes, tRes] = await Promise.all([
+        typeof tmdbClient.upcoming === 'function' ? tmdbClient.upcoming({ region: 'IN', page: 1 }).catch(() => ({ results: [] })) : Promise.resolve({ results: [] }),
+        typeof tmdbClient.onTheAir === 'function' ? tmdbClient.onTheAir({ page: 1 }).catch(() => ({ results: [] })) : Promise.resolve({ results: [] }),
+      ]);
+      upcomingMovies = (mRes?.results || []).slice(0, 5).map((item) => ({ ...item, media_type: 'movie' }));
+      onAirShows = (tRes?.results || []).slice(0, 3).map((item) => ({ ...item, media_type: 'tv' }));
+    } catch (error) {
+      console.error('[upcoming]', error?.message || error);
+    }
+
+    const combined = [...upcomingMovies, ...onAirShows];
+    if (!combined.length) {
+      return replyChunkedHtml(ctx, '<b>Upcoming OTT &amp; Release Radar</b>', [], 'upcoming', undefined, progress);
+    }
+    await progress.step(1, { minGapMs: 0 });
+    const keyboard = new InlineKeyboard();
+    const lines = combined.slice(0, 6).map((item, idx) => {
+      const name = item.title || item.name || 'Untitled';
+      const relDate = item.release_date || item.first_air_date || 'TBA';
+      const label = item.media_type === 'tv' ? 'Series' : 'Movie';
+      keyboard
+        .text(`${idx + 1}. Check OTT`, `check:${item.media_type}:${item.id}`)
+        .text('+ Watchlist', `add:${item.media_type}:${item.id}`)
+        .row();
+      return `${idx + 1}. <b>${escapeHtml(name)}</b> (${label} · ${escapeHtml(relDate)})`;
+    });
+    return progress.replace(
+      [
+        '<b>Upcoming Releases &amp; Active Series (IN / Global)</b>',
+        '',
+        ...lines,
+        '',
+        formatTipFooter(pickTip('upcoming', combined.length)),
+      ].join('\n'),
+      { reply_markup: keyboard },
+    );
+  }
+
   bot.command('start', async (ctx) => {
     await ensureSubscriber(ctx);
     if (isAdmin(ctx.from?.id)) {
@@ -378,10 +551,10 @@ export function createBot({
     }
     const welcome = [
       `<b>Welcome to ${escapeHtml(config.botName)}</b>`,
-      'India + worldwide OTT release tracker and live streaming checker.',
+      'India + worldwide OTT release tracker, poster lookup, IMDb ratings, and Xloop availability radar.',
       '',
       '<b>Quick Actions</b>',
-      'Send <code>/check TITLE</code> (or type any movie name here) to see where it streams right now, or open the menu below.',
+      'Send <code>/check TITLE</code> (or type any movie name here) to check live OTT platforms and download availability, or use the menu below.',
       '',
       formatTipFooter(pickTip('welcome', 0)),
     ].join('\n');
@@ -437,7 +610,7 @@ export function createBot({
 
   bot.command('today', (ctx) => sendChanges(ctx, { detected_at: { $gte: dateWindow(1) } }, '<b>OTT RADAR - Last 24 Hours</b>', 'today'));
   bot.command('week', (ctx) => sendChanges(ctx, { detected_at: { $gte: dateWindow(7) } }, '<b>OTT RADAR - Last 7 Days</b>', 'today'));
-  bot.command('in', (ctx) => sendChanges(ctx, { region: /^IN/i, detected_at: { $gte: dateWindow(7) } }, '<b>OTT RADAR - India (IN) Updates</b>', 'today'));
+  bot.command(['in', 'india'], (ctx) => sendChanges(ctx, { region: /^IN/i, detected_at: { $gte: dateWindow(7) } }, '<b>OTT RADAR - India (IN) Updates</b>', 'today'));
   bot.command('region', async (ctx) => {
     const raw = String(ctx.match || '').trim().toUpperCase();
     if (!/^[A-Z]{2}$/.test(raw)) {
@@ -446,11 +619,12 @@ export function createBot({
     return sendChanges(ctx, { region: new RegExp(`^${raw}`, 'i') }, `<b>OTT RADAR - Region: ${escapeHtml(raw)}</b>`, 'today');
   });
   bot.command('status', sendStatusCard);
+  bot.command('trending', sendTrendingFeed);
   bot.command('dubbed', (ctx) => sendChanges(ctx, { change_type: 'new_dub', confidence: 'confirmed' }, '<b>Confirmed Dubbed Audio Additions</b>', 'evidence'));
   bot.command('oldott', (ctx) => sendChanges(ctx, { year: { $lte: new Date().getFullYear() - 1 }, change_type: { $in: ['catalogue_addition', 'catalogue_return', 'platform_transfer'] } }, '<b>Older Titles - New OTT Arrivals</b>', 'today'));
   bot.command('extended', (ctx) => sendChanges(ctx, { change_type: 'extended_cut', confidence: 'confirmed' }, '<b>Extended &amp; Director Cut Additions</b>', 'evidence'));
   bot.command('leaving', (ctx) => sendChanges(ctx, { change_type: 'leaving_soon', leave_date: { $gte: new Date().toISOString().slice(0, 10) } }, '<b>Leaving OTT Soon</b>', 'alerts'));
-  bot.command('upcoming', (ctx) => sendChanges(ctx, { change_type: { $in: ['new_premiere', 'new_season', 'new_episode'] }, release_date: { $gte: new Date().toISOString().slice(0, 10) } }, '<b>Upcoming OTT Releases</b>', 'alerts'));
+  bot.command('upcoming', sendUpcomingFeed);
 
   bot.command('platform', async (ctx) => {
     const name = String(ctx.match || '').trim();
@@ -461,25 +635,24 @@ export function createBot({
   async function handleCheckQuery(ctx, rawQuery) {
     const query = String(rawQuery || '').trim();
     if (!query) return ctx.reply('Usage: /check Movie or Series Title');
+    const progress = await startRadarProgress(ctx, { mode: 'check', query });
     let results;
     try {
       results = await tmdbClient.search(query);
     } catch (error) {
       console.error('[check-search]', error?.message || error);
-      return ctx.reply(
+      return progress.replace(
         `Could not reach TMDB right now for <code>${escapeHtml(query)}</code>. Please try again in a moment.\n\n<b>${escapeHtml(FOOTER)}</b>`,
-        { parse_mode: 'HTML' },
       );
     }
     if (!results.length) {
-      return ctx.reply(
+      return progress.replace(
         `No matching movie or series found for <code>${escapeHtml(query)}</code>.\n\n<b>${escapeHtml(FOOTER)}</b>`,
-        { parse_mode: 'HTML' },
       );
     }
     const top = results[0];
     const mediaType = top.media_type === 'tv' ? 'tv' : 'movie';
-    return renderInstantAvailability(ctx, mediaType, top.id, top);
+    return renderInstantAvailability(ctx, mediaType, top.id, top, progress);
   }
 
   bot.command(['check', 'ott'], (ctx) => handleCheckQuery(ctx, ctx.match));
@@ -487,17 +660,18 @@ export function createBot({
   bot.command('search', async (ctx) => {
     const query = String(ctx.match || '').trim();
     if (!query) return ctx.reply('Usage: /search Interstellar');
+    const progress = await startRadarProgress(ctx, { mode: 'search', query });
     let results;
     try {
       results = await tmdbClient.search(query);
     } catch (error) {
       console.error('[search]', error?.message || error);
-      return ctx.reply(
+      return progress.replace(
         `Could not reach TMDB right now for <code>${escapeHtml(query)}</code>. Please try again shortly.\n\n<b>${escapeHtml(FOOTER)}</b>`,
-        { parse_mode: 'HTML' },
       );
     }
-    if (!results.length) return ctx.reply('No matching title found in TMDB.');
+    if (!results.length) return progress.replace(`No matching title found in TMDB for <code>${escapeHtml(query)}</code>.`);
+    await progress.step(1, { minGapMs: 0 });
     const keyboard = new InlineKeyboard();
     const lines = results.slice(0, 6).map((item, index) => {
       const name = item.title || item.name;
@@ -509,7 +683,7 @@ export function createBot({
         .row();
       return `${index + 1}. <b>${escapeHtml(name)}</b> (${mediaType === 'tv' ? 'Series' : 'Movie'} · ${year})`;
     });
-    await ctx.reply(
+    return progress.replace(
       [
         `<b>Search Results: ${escapeHtml(query)}</b>`,
         '',
@@ -517,14 +691,15 @@ export function createBot({
         '',
         formatTipFooter(pickTip('search', results.length)),
       ].join('\n'),
-      { parse_mode: 'HTML', reply_markup: keyboard },
+      { reply_markup: keyboard },
     );
   });
 
   bot.callbackQuery(/^check:(movie|tv):(\d+)$/, async (ctx) => {
     const [, mediaType, rawId] = ctx.match;
-    await safeAnswerCbQuery(ctx, { text: 'Checking OTT providers...' });
-    await renderInstantAvailability(ctx, mediaType, Number(rawId));
+    await safeAnswerCbQuery(ctx, { text: 'Scanning OTT & ratings...' });
+    const progress = await startRadarProgress(ctx, { mode: 'check', query: `TMDB ${mediaType.toUpperCase()} #${rawId}` });
+    await renderInstantAvailability(ctx, mediaType, Number(rawId), null, progress);
   });
 
   bot.callbackQuery(/^add:(movie|tv):(\d+)$/, async (ctx) => {
@@ -652,6 +827,8 @@ export function createBot({
       { parse_mode: 'HTML', reply_markup: mainMenuKeyboard() },
     );
   });
+  bot.callbackQuery('menu:trending', async (ctx) => { await safeAnswerCbQuery(ctx); return sendTrendingFeed(ctx); });
+  bot.callbackQuery('menu:upcoming', async (ctx) => { await safeAnswerCbQuery(ctx); return sendUpcomingFeed(ctx); });
   bot.callbackQuery('menu:today', async (ctx) => { await safeAnswerCbQuery(ctx); return sendChanges(ctx, { detected_at: { $gte: dateWindow(1) } }, '<b>OTT RADAR - Last 24 Hours</b>', 'today'); });
   bot.callbackQuery('menu:week', async (ctx) => { await safeAnswerCbQuery(ctx); return sendChanges(ctx, { detected_at: { $gte: dateWindow(7) } }, '<b>OTT RADAR - Last 7 Days</b>', 'today'); });
   bot.callbackQuery('menu:in', async (ctx) => { await safeAnswerCbQuery(ctx); return sendChanges(ctx, { region: /^IN/i, detected_at: { $gte: dateWindow(7) } }, '<b>OTT RADAR - India (IN) Updates</b>', 'today'); });
@@ -698,25 +875,29 @@ export function createBot({
 
   bot.command('scan', async (ctx) => {
     if (!isAdmin(ctx.from?.id)) return ctx.reply('This command is available to administrators only.');
-    const statusMsg = await ctx.reply('<i>Running catalogue sync (TMDB Trending, India OTT Discover, Watchlists)...</i>', { parse_mode: 'HTML' });
+    const progress = await startRadarProgress(ctx, { mode: 'scan', query: 'Full Catalogue Sync' });
     deferWork((async () => {
       try {
-        const stats = await runCatalogSyncFn(bot);
+        const stats = await runCatalogSyncFn(bot, {
+          onProgress: (idx) => progress.step(idx, { minGapMs: 500 }),
+        });
+        const secs = stats.durationMs ? `${(stats.durationMs / 1000).toFixed(1)}s` : 'done';
         const text = [
           '<b>Catalogue Sync Finished (Admin Only)</b>',
           '',
-          `<b>Status:</b> ${escapeHtml(stats.status)}`,
+          `<b>Status:</b> ${escapeHtml(stats.status)} (${secs})`,
           `<b>TMDB Trending:</b> ${stats.tmdbScanned} scanned`,
-          `<b>India/Region OTT Discover:</b> ${stats.discoverScanned} scanned`,
+          `<b>India/Regional OTT Discover:</b> ${stats.discoverScanned} scanned`,
           `<b>Subscriber Watchlists:</b> ${stats.watchlistScanned} scanned`,
+          `<b>Changes Detected:</b> ${stats.changesDetected || 0}`,
           `<b>Watchmode Catalog:</b> ${stats.watchmodeScanned} scanned`,
           '',
           formatTipFooter(pickTip('status', 0)),
         ].join('\n');
-        await bot.api.editMessageText(ctx.chat.id, statusMsg.message_id, text, { parse_mode: 'HTML' }).catch(() => ctx.reply(text, { parse_mode: 'HTML' }));
+        await progress.replace(text);
       } catch (err) {
         const errText = `Catalogue sync failed: ${escapeHtml(err?.message || 'Unknown error')}`;
-        await bot.api.editMessageText(ctx.chat.id, statusMsg.message_id, errText, { parse_mode: 'HTML' }).catch(() => ctx.reply(errText, { parse_mode: 'HTML' }));
+        await progress.replace(errText);
       }
     })());
   });
@@ -751,7 +932,7 @@ export function createBot({
   });
 
   bot.command('review', async (ctx) => {
-    if (!isAdmin(ctx.from.id)) return ctx.reply('This command is available to administrators only.');
+    if (!isAdmin(ctx.from?.id)) return ctx.reply('This command is available to administrators only.');
     const pending = await dbRef().collection('source_evidence').find({ status: 'pending' }).sort({ created_at: 1 }).limit(10).toArray();
     if (!pending.length) return ctx.reply('No pending evidence reports.');
     const lines = pending.map((item) => `<code>${item._id}</code> · ${escapeHtml(item.evidence_type)}\n${escapeHtml(item.title)} · ${escapeHtml(item.platform)} · ${escapeHtml(item.region)}\n${escapeHtml(item.language || item.version || '')}\n<a href="${escapeHtml(item.source_url)}">Evidence link</a>`);
@@ -759,7 +940,7 @@ export function createBot({
   });
 
   bot.command('approve', async (ctx) => {
-    if (!isAdmin(ctx.from.id)) return ctx.reply('This command is available to administrators only.');
+    if (!isAdmin(ctx.from?.id)) return ctx.reply('This command is available to administrators only.');
     const id = String(ctx.match || '').trim();
     if (!safeObjectId(id)) return ctx.reply('Usage: /approve EVIDENCE_ID');
     const db = dbRef();
@@ -786,7 +967,7 @@ export function createBot({
   });
 
   bot.command('reject', async (ctx) => {
-    if (!isAdmin(ctx.from.id)) return ctx.reply('This command is available to administrators only.');
+    if (!isAdmin(ctx.from?.id)) return ctx.reply('This command is available to administrators only.');
     const id = String(ctx.match || '').trim();
     if (!safeObjectId(id)) return ctx.reply('Usage: /reject EVIDENCE_ID');
     const result = await dbRef().collection('source_evidence').updateOne(

@@ -26,6 +26,7 @@ export const config = {
   mongoDatabase: (process.env.MONGODB_DATABASE || 'ott_radar').trim() || 'ott_radar',
   tmdbToken: (process.env.TMDB_READ_ACCESS_TOKEN || '').trim(),
   tmdbApiKey: (process.env.TMDB_API_KEY || '').trim(),
+  omdbApiKey: (process.env.OMDB_API_KEY || '').trim(),
   watchmodeKey: (process.env.WATCHMODE_API_KEY || '').trim(),
   watchmodeRegions: list(process.env.WATCHMODE_REGIONS || 'IN,US,GB').map((code) => code.toUpperCase()),
   watchmodePaidFeatures: String(process.env.WATCHMODE_PAID_FEATURES || 'false').toLowerCase() === 'true',
@@ -38,15 +39,18 @@ export const config = {
   pollIntervalMinutes: Math.max(10, Number(process.env.POLL_INTERVAL_MINUTES || 30)),
   digestHour: Math.min(23, Math.max(0, Number(process.env.DAILY_DIGEST_HOUR || 9))),
   timezone: process.env.BOT_TIMEZONE || 'Asia/Kolkata',
-  tmdbTrendingPages: Math.max(1, Number(process.env.TMDB_TRENDING_PAGES || 2)),
+  tmdbTrendingPages: Math.max(1, Number(process.env.TMDB_TRENDING_PAGES || 1)),
   tmdbDiscoverRegions: list(process.env.TMDB_DISCOVER_REGIONS || 'IN').map((code) => code.toUpperCase()),
+  tmdbDiscoverLanguages: list(process.env.TMDB_DISCOVER_LANGUAGES || 'te,hi,ta,ml').map((code) => code.toLowerCase()),
   tmdbDiscoverPages: Math.max(1, Number(process.env.TMDB_DISCOVER_PAGES || 1)),
+  tmdbSyncConcurrency: Math.max(1, Math.min(6, Number(process.env.TMDB_SYNC_CONCURRENCY || 4))),
   httpTimeoutMs: Math.max(3000, Number(process.env.HTTP_TIMEOUT_MS || 15000)),
   port: Math.max(0, Number(process.env.PORT || 0) || 0),
   hybridCollectorOnly: String(process.env.HYBRID_COLLECTOR_ONLY || 'false').toLowerCase() === 'true'
     || String(process.env.HYBRID_COLLECTOR_ONLY || '') === '1',
   webhookUrl: normalizeUrl(process.env.TELEGRAM_WEBHOOK_URL),
   webhookSecret: (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim(),
+  cronSecret: (process.env.CRON_SECRET || '').trim(),
   xloopSiteUrl: normalizeUrl(process.env.XLOOP_SITE_URL || 'https://xloop-rose.vercel.app'),
 };
 

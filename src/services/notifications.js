@@ -1,5 +1,6 @@
 import { getDatabase } from '../db.js';
 import { config } from '../config.js';
+import { omdb as defaultOmdb } from '../sources/omdb.js';
 import { formatChange, getPosterUrl } from '../utils/format.js';
 import { attachPlatformLinks } from './platform-links.js';
 import { formatTipFooter, pickTip } from './branding.js';
@@ -12,8 +13,19 @@ function matchesSubscriberRegion(subscriber, change) {
   return prefs.some((code) => region.startsWith(String(code || '').toUpperCase()));
 }
 
-export async function notifyRealtime(bot, change) {
+export async function notifyRealtime(bot, change, { omdbClient = defaultOmdb } = {}) {
   const enrichedChange = await attachPlatformLinks(change);
+  let poster = getPosterUrl(enrichedChange);
+  if (!poster && omdbClient?.enabled && (enrichedChange.imdb_id || enrichedChange.title)) {
+    const omdbInfo = await omdbClient.lookup({
+      imdbId: enrichedChange.imdb_id,
+      title: enrichedChange.title,
+      year: enrichedChange.year,
+      mediaType: enrichedChange.media_type,
+    }).catch(() => null);
+    if (omdbInfo?.posterUrl) poster = omdbInfo.posterUrl;
+  }
+
   const cursor = getDatabase().collection('watchlists').find({
     active: { $ne: false }, realtime_enabled: { $ne: false },
   });
@@ -25,12 +37,11 @@ export async function notifyRealtime(bot, change) {
     '',
     formatTipFooter(tip),
   ].join('\n');
-  const poster = getPosterUrl(enrichedChange);
 
   for await (const subscriber of cursor) {
     if (!matchesSubscriberRegion(subscriber, enrichedChange)) continue;
     try {
-      if (poster) {
+      if (poster && caption.length <= 1024) {
         try {
           await bot.api.sendPhoto(subscriber.chat_id, poster, { caption, parse_mode: 'HTML' });
         } catch (photoError) {
